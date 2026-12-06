@@ -89,7 +89,7 @@ include = ["escape*"]
 # _build_peak_icon) -- edited in Inkscape, loaded at runtime via QIcon().
 "escape" = ["icons/*.svg"]
 # escape.bernina's 3D page of the diffractometer (three.js, self-contained)
-"escape.bernina" = ["diffractometer_3d.html"]
+"escape.bernina" = ["diffractometer_3d.html", "presets.json"]
 
 [tool.setuptools_scm]
 # version is derived automatically from git tags: v0.1.0 -> 0.1.0

@@ -37,6 +37,39 @@ stack: ``pip install "escape-fel[bernina]"``.
 .. automodule:: escape.bernina.otti
    :members:
 
+.. automodule:: escape.bernina.thc
+   :members: aperture_check, APERTURES
+
+.. automodule:: escape.bernina.crystal
+   :members:
+
+.. automodule:: escape.bernina.grazing
+   :members:
+
+The reflections app
+-------------------
+
+The interactive diffraction calculator of bernina-scripts (on Binder and in
+the browser) is ``escape.bernina.apps.reflections``, so that eco can open the
+same app on the beamline. In a notebook:
+
+.. code-block:: python
+
+   from escape.bernina.apps.reflections import ReflectionsApp
+
+   ReflectionsApp().ui
+
+Linked to a crystal kept elsewhere, ``ReflectionsApp(host=...)`` starts from
+the host's sample and constraints, has "current" buttons for the live
+energy, angles and detector, and writes the sample back after a confirm
+(``ReflectionsHost`` lists what a host provides; eco's
+``crystal.widget_reflections()`` is one). Orientation lines hold at the
+*mount angles* (``Sample(..., mount=...)``), e.g. chi = 90 on a surface
+diffractometer, where "(0,0,1) > up" then means what it says.
+
+.. automodule:: escape.bernina.apps.reflections
+   :members: ReflectionsApp, ReflectionsHost
+
 .. automodule:: escape.bernina.rebin
    :members: Grid, FixedBinner, StreamBinner, scan_grid, detector_pixels, jungfrau_pixels,
              shot_geometry, pixel_corrections, pixel_coordinates, poni_to_frame, frame_to_poni,

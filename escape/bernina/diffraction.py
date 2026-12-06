@@ -86,18 +86,37 @@ _u_from_two = u_from_two          # names used before the move to hklforge.orien
 _u_from_one = u_from_one
 
 
+def parse_mount(text) -> dict | None:
+    """The sample circles orientations hold at: "mu eta chi phi" (4 numbers,
+    commas allowed), a dict, or empty/None (all 0, returned as None)."""
+    if text is None or isinstance(text, dict):
+        m = {k: float(v) for k, v in (text or {}).items() if k in SAMPLE_CIRCLES}
+        return m if any(m.values()) else None
+    parts = [x for x in str(text).replace(",", " ").strip("()[] ").split() if x]
+    if not parts:
+        return None
+    if len(parts) != len(SAMPLE_CIRCLES):
+        raise ValueError(f"mount {text!r}: {len(SAMPLE_CIRCLES)} angles, {' '.join(SAMPLE_CIRCLES)}, e.g. 0 0 90 0")
+    m = dict(zip(SAMPLE_CIRCLES, (float(x) for x in parts)))
+    return m if any(m.values()) else None
+
+
 @dataclass
 class Sample:
     """A crystal mounted on the diffractometer.
 
     ``cell`` = dict(a, b, c, alpha, beta, gamma) in angstrom and degrees;
-    ``orientations`` = [(hkl, lab xyz), ...] at all angles 0 (the first two
-    are used); ``surface`` and ``reference`` are (h, k, l) or None.
+    ``orientations`` = [(hkl, lab xyz), ...] with the sample circles at
+    ``mount`` ({circle: degrees}, missing ones 0; None: all angles 0), the
+    first two are used; ``surface`` and ``reference`` are (h, k, l) or None.
+    A mount at chi = 90 (a surface diffractometer with the phi axis
+    vertical) lets "(0,0,1) > up" mean what it says there.
     """
     cell: dict
     orientations: list
     surface: tuple | None = None
     reference: tuple | None = DEFAULT_REFERENCE
+    mount: dict | None = None
     B: np.ndarray = field(init=False, repr=False)
     U: np.ndarray = field(init=False, repr=False)
 
@@ -106,16 +125,21 @@ class Sample:
         self.B = b_matrix(*(float(c[k]) for k in ("a", "b", "c", "alpha", "beta", "gamma")))
         if not self.orientations:
             raise ValueError('no orientation: give at least one line "(h,k,l) > (x,y,z)"')
-        (h1, v1), *rest = self.orientations
+        R = GEOMETRY.sample_matrix(dict(self.mount or {}))      # phi frame -> lab at the mount
+        oris = [(h, R.T @ np.asarray(v, float)) for h, v in self.orientations]
+        (h1, v1), *rest = oris
         self.U = _u_from_two(self.B, h1, v1, *rest[0]) if rest else _u_from_one(self.B, h1, v1)
 
     @classmethod
-    def from_text(cls, cell: dict, orientations: str, surface: str = "", reference: str = "(1,0,0)"):
-        """From the app's text fields; an empty surface/reference means none."""
+    def from_text(cls, cell: dict, orientations: str, surface: str = "", reference: str = "(1,0,0)",
+                  mount: str | dict | None = None):
+        """From the app's text fields; an empty surface/reference means none;
+        ``mount``: the sample circles the orientations hold at, "mu eta chi
+        phi" (e.g. "0 0 90 0") or a dict; empty: all 0."""
         lines = [ln.strip() for ln in str(orientations).splitlines() if ln.strip()]
         surf = parse_vector(surface) if str(surface).strip() else None
         ref = parse_vector(reference) if str(reference).strip() else None
-        return cls(dict(cell), parse_orientations(lines), surf, ref)
+        return cls(dict(cell), parse_orientations(lines), surf, ref, parse_mount(mount))
 
     @property
     def UB(self) -> np.ndarray:
