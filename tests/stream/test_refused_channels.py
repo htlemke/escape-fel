@@ -66,8 +66,21 @@ class RefusingDispatcherStream:
         self.aborted = True
 
 
+SILENT = {"JF03T01V02:roi_intensities"}  # known to the dispatcher, no data for 13 days
+
+
 def channel_status(channels, base_url=None):
-    return {c: {"configured": c in KNOWN, "connected": c in KNOWN, "recording": c in KNOWN} for c in channels}
+    import datetime
+
+    states = {}
+    for c in channels:
+        if c in SILENT:
+            last = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=13)
+            states[c] = {"configured": True, "connected": True, "recording": False,
+                         "last event": last, "time since": datetime.timedelta(days=13)}
+        else:
+            states[c] = {"configured": c in KNOWN, "connected": c in KNOWN, "recording": c in KNOWN}
+    return states
 
 
 @pytest.fixture
@@ -160,3 +173,29 @@ def test_a_passing_dispatcher_error_drops_nothing(monkeypatch):
     assert not ctx._refuse(group, Exception("Unable to request stream for specified channels - 500"))
     assert not ctx._refuse(group, Exception("connection reset"))
     assert handler.refused == set() and group.channels == ["fast"]
+
+
+def test_a_known_channel_without_data_is_left_out_once(ew, capsys):
+    """The dispatcher refuses a stream of only silent channels with the same
+    500 as for unknown ones: say how long it has been quiet instead of
+    reconnecting forever."""
+    (dead,) = SILENT
+    ew.registerSource(dead)
+    fast = es.Stream("fast", ew)
+    fast.accumulate(True)
+    assert wait_until(lambda: len(fast) > 50)
+    out = capsys.readouterr().out
+    assert out.count(f"{dead!r} is known to the dispatcher but has had no data for 13 days") == 1
+    assert "the dispatcher does not know" not in out
+    assert dead in ew._eventHandler.refused
+    time.sleep(1.0)
+    assert ew.reconnects == 0
+    fast.accumulate(False)
+
+
+def test_a_channel_quiet_for_a_moment_is_not_silent():
+    import datetime
+
+    assert dh._silent_for({"configured": True, "recording": False, "time since": datetime.timedelta(seconds=5)}) is None
+    assert dh._silent_for({"configured": True, "recording": True}) is None
+    assert dh._silent_for({"configured": True, "recording": False, "time since": datetime.timedelta(days=2)}) > 1e5

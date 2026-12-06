@@ -397,6 +397,38 @@ def _plan_groups(channels, threshold):
     return groups or [[]]
 
 
+SILENT_S = 60.0  # s without data before a known channel counts as silent
+
+
+def _silent_for(state):
+    """Seconds a channel the dispatcher knows has delivered nothing, from its
+    ``get_channel_status`` entry, if it is not recording and has been quiet
+    for more than SILENT_S; else None. The dispatcher refuses a stream of
+    only such channels with the same HTTP 500 as for unknown ones (seen with
+    a Jungfrau ROI channel 13 days after its detector was taken off)."""
+    state = state or {}
+    if state.get("recording") is not False:
+        return None
+    since = state.get("time since")
+    seconds = since.total_seconds() if hasattr(since, "total_seconds") else None
+    if seconds is None:
+        last = state.get("last event")
+        if hasattr(last, "timestamp"):
+            seconds = time.time() - last.timestamp()
+    if seconds is None or seconds > SILENT_S:
+        return seconds if seconds is not None else float("inf")
+    return None
+
+
+def _age_text(seconds):
+    if seconds is None or seconds == float("inf"):
+        return "an unknown time"
+    for unit, size in (("days", 86400), ("h", 3600), ("min", 60)):
+        if seconds >= size:
+            return f"{seconds / size:.0f} {unit}"
+    return f"{seconds:.0f} s"
+
+
 class _GroupedDispatcherContext:
     """Dispatcher context with one connection per delay group (see above)."""
 
@@ -520,14 +552,23 @@ class _GroupedDispatcherContext:
             _logger.debug("channel status check failed: %s", exc)
             return False
         unknown = [c for c in g.channels if not (states.get(c) or {}).get("configured")]
-        if not unknown:
+        silent = [c for c in g.channels if c not in unknown and _silent_for(states.get(c)) is not None]
+        if not unknown and not silent:
             return False
-        self.h.refused.update(unknown)
-        print("DataHubEventHandler: the dispatcher does not know "
-              + ", ".join(repr(c) for c in unknown)
-              + " -- left out of the connection (check the name; a computed Stream's name is not a channel).")
+        self.h.refused.update(unknown + silent)
+        if unknown:
+            print("DataHubEventHandler: the dispatcher does not know "
+                  + ", ".join(repr(c) for c in unknown)
+                  + " -- left out of the connection (check the name; a computed Stream's name is not a channel).")
+        for c in silent:
+            last = (states.get(c) or {}).get("last event")
+            print(f"DataHubEventHandler: {c!r} is known to the dispatcher but has had no data "
+                  f"for {_age_text(_silent_for(states.get(c)))}"
+                  + (f" (last {last:%Y-%m-%d %H:%M})" if hasattr(last, "strftime") else "")
+                  + " -- left out of the connection. Is its detector or processing running, "
+                  "or is this the right detector? Subscribe again once it delivers.")
         self._close(g.stream, _bsread_receive_timeout_s(self.h) + 1.0)
-        g.channels = [c for c in g.channels if c not in unknown]
+        g.channels = [c for c in g.channels if c not in unknown and c not in silent]
         if g.channels:
             self._open(g)
         else:
