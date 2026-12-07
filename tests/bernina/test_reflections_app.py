@@ -97,7 +97,7 @@ def test_tools_run(app):
     assert len(app.results["table"]) == 4 and app.results["reachable"]["reachable"].any()
     # results are written into the tools' HTML areas (not Output widgets), busy line gone, buttons back
     for area, btn in ((app.t_out, app.t_btn), (app.r_out, app.r_btn), (app.c_out, app.c_btn)):
-        assert "<table" in area.widget.value and "&#8987;" not in area.widget.value and not btn.disabled
+        assert "<table" in area.html.value and "&#8987;" not in area.html.value and not btn.disabled
     assert app.t_progress.layout.display == "none"
     m, spots = app.results["detector"]
     assert m["h"].shape[0] > 10
@@ -598,3 +598,94 @@ def test_start_fresh_after_a_link_drops_the_link(app):
     plain.state_from_view.value = json.dumps({"kind": "offer", "address": "http://localhost:8866/a.ipynb"})
     plain.fresh_btn.click()
     assert "reloadTo" not in _payload(plain)
+
+
+def test_structure_factors_to_3d_view(app):
+    """With a CIF the 3D view gets |F|^2 of every reachable reflection
+    (its structure-factor spheres), recomputed when the energy changes and
+    cleared with the CIF; without a CIF it gets None."""
+    pytest.importorskip("xraydb")
+    view = pytest.importorskip("hklforge.view")
+    if not hasattr(view, "structure_factor_nodes"):
+        pytest.skip("hklforge without structure-factor spheres")
+    app.push_view()
+    assert _payload(app)["structureFactors"] is None
+    _load_si_cif(app)
+    app.push_view()
+    sf = _payload(app)["structureFactors"]
+    want = view.structure_factor_nodes(app.structure, app.energy())
+    assert sf["hkl"] == want["hkl"] and np.allclose(sf["f2"], want["f2"], rtol=1e-12)
+    assert sf["energy"] == pytest.approx(app.energy())
+    assert [1, 1, 1] in sf["hkl"] and [0, 0, 2] not in sf["hkl"]      # (002) forbidden in Si
+    old = len(sf["hkl"])
+    app.ctrl["energy"].value = app.energy() + 3000                    # more reflections reachable
+    app.push_view()
+    sf2 = _payload(app)["structureFactors"]
+    assert sf2["energy"] == pytest.approx(app.energy()) and len(sf2["hkl"]) > old
+    app._clear_cif()
+    app.push_view()
+    assert _payload(app)["structureFactors"] is None
+
+
+def test_example_cifs_and_atoms_to_3d_view(app):
+    """The CIF row's example menu loads each of hklforge's example CIFs as an
+    upload would; the 3D view then gets the cell's atoms (real-space drawing),
+    and None (lattice points) after the CIF is removed."""
+    ex = pytest.importorskip("hklforge.crystal.examples")
+    view = pytest.importorskip("hklforge.view")
+    if not hasattr(view, "structure_atoms"):
+        pytest.skip("hklforge without the real-space structure")
+    names = [v for _, v in app.cif_example.options if v]
+    assert names == ex.names()
+    for name in names:
+        app.cif_example.value = name
+        assert app.cif_example.value == ""                      # back to the prompt
+        st = ex.load(name)
+        assert app.structure is not None and app.ctrl["uc_a"].value == pytest.approx(st.cell["a"])
+        assert app.ctrl["uc_gamma"].value == pytest.approx(st.cell["gamma"])
+        app.push_view()
+        atoms = _payload(app)["structure"]
+        assert atoms == view.structure_atoms(app.structure) and len(atoms["atoms"]) == len(st.atoms()[1])
+    app.cif_example.value = "Si"                                 # the same one twice in a row
+    app.cif_example.value = "Si"
+    assert app.structure.name == "Si"
+    app._clear_cif()
+    app.push_view()
+    assert _payload(app)["structure"] is None
+
+
+def test_table_columns_fold_and_transpose(app):
+    """The bar above a tool's table folds the real angles, the virtual angles
+    and the crystal columns away and transposes the table; the stored result
+    keeps every column."""
+    from escape.bernina.apps.reflections import REAL_ANGLES, VIRTUAL_ANGLES, TRANSPOSE_SYMBOL
+    _load_si_cif(app)
+    app.t_source.value = "list"
+    app.run_table()
+    area, full = app.t_out, app.results["table"]
+    assert area.bar.layout.display == "flex" and area.transpose.description == TRANSPOSE_SYMBOL
+    cols = {str(c) for c in full.columns}
+    real = cols & set(REAL_ANGLES)
+    virtual = cols & set(VIRTUAL_ANGLES)
+    assert real and virtual and "|F|" in cols
+
+    def headers():
+        import re
+        return set(re.findall(r"<th[^>]*>([^<]+)</th>", area.html.value))
+
+    assert real | virtual <= headers()
+    area.show_real.value = False
+    assert not (real & headers()) and virtual <= headers()
+    area.show_virtual.value = False
+    area.show_crystal.value = False
+    shown = area.view(full)
+    assert not ({str(c) for c in shown.columns} & (real | virtual | {"|F|", "|F|²", "d [A]"}))
+    assert len(shown.columns) < len(full.columns) and list(app.results["table"].columns) == list(full.columns)
+    area.transpose.value = True
+    t = area.view(full)
+    assert list(t.columns) == list(shown.index) and list(t.index) == list(shown.columns)
+    area.show_real.value = area.show_virtual.value = area.show_crystal.value = True
+    area.transpose.value = False
+    assert real | virtual <= headers()
+    area.clear_output()
+    assert area.bar.layout.display == "none"            # no table, no bar

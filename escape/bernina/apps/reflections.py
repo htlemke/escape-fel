@@ -44,6 +44,19 @@ from hklforge.view import iframe as view_iframe
 from hklforge.view import message as view_message
 from hklforge.view import page as view_page
 from hklforge.view import payload_html
+
+try:
+    from hklforge.view import structure_factor_nodes
+except ImportError:                    # hklforge without the structure-factor spheres
+    structure_factor_nodes = None
+try:
+    from hklforge.view import structure_atoms
+except ImportError:                    # hklforge without the real-space structure
+    structure_atoms = None
+try:
+    from hklforge.crystal import examples as cif_examples
+except ImportError:                    # hklforge without example CIFs
+    cif_examples = None
 from hklforge.virtual import virtual_angles
 
 from .. import crystal as cry
@@ -329,6 +342,15 @@ def _working(area, button=None, progress=None, text="computing ..."):
             progress.layout.display = "none"
 
 
+# Column groups a table's view can fold away (ResultArea's bar): the
+# diffractometer's own circles ("real" angles), the virtual (physical) angles
+# and the crystal columns. Every other column always shows.
+REAL_ANGLES = tuple(dif.GEOMETRY.names) + ("energy",)
+VIRTUAL_ANGLES = ("theta", "ttheta", "qaz", "naz", "alpha", "beta", "psi", "tau", "betain", "betaout", "omega")
+CRYSTAL_COLUMNS = ("d [A]", "2theta", "allowed", "why not", "mult", "|F|", "|F|²", "I rel")
+TRANSPOSE_SYMBOL = "\u21c4\u1d40"          # ⇄ᵀ
+
+
 class ResultArea:
     """Where a tool writes its result: an HTML widget whose value is set
     directly - ``with area: print(...)`` collects text, ``show_df`` adds a
@@ -337,15 +359,55 @@ class ResultArea:
     Not an Output widget: in the browser version (xeus-python) output printed
     from a button callback never reaches an Output widget, so the tools
     seemed to do nothing. Setting a widget's value works in every front-end.
+
+    Above a table a small bar folds column groups away (real angles,
+    virtual angles, crystal columns) and transposes it (``TRANSPOSE_SYMBOL``);
+    it only changes how the stored tables are drawn.
     """
 
     def __init__(self, layout=None):
-        self.widget = widgets.HTML(layout=layout or L(width="100%"))
+        self.html = widgets.HTML(layout=L(width="100%"))
+        chk = lambda d, tip: widgets.Checkbox(value=True, description=d, indent=False, tooltip=tip,  # noqa: E731
+                                              layout=L(width="auto", margin="0 10px 0 0"))
+        self.show_real = chk("real angles", "the diffractometer circles (" + ", ".join(REAL_ANGLES) + ")")
+        self.show_virtual = chk("virtual angles", "theta, 2theta, qaz, naz, alpha, beta, psi, tau, betain, betaout, omega")
+        self.show_crystal = chk("crystal", "d, 2theta, allowed, why not, multiplicity, |F|, |F|², I rel")
+        self.transpose = widgets.ToggleButton(value=False, description=TRANSPOSE_SYMBOL, tooltip="transpose the table",
+                                              layout=L(width="44px", height="24px"))
+        for c in (self.show_real, self.show_virtual, self.show_crystal, self.transpose):
+            c.observe(lambda _c: self._render(), names="value")
+        self.bar = widgets.HBox([widgets.HTML('<span style="font-size:12px;color:#555;margin-right:6px">columns:</span>'),
+                                 self.show_real, self.show_virtual, self.show_crystal, self.transpose],
+                                layout=L(display="none", align_items="center"))
+        self.widget = widgets.VBox([self.bar, self.html], layout=layout or L(width="100%"))
         self._parts = []
         self._busy = ""
 
+    def view(self, df):
+        """``df`` with the folded column groups left out, transposed if asked."""
+        hide = set()
+        for box, names in ((self.show_real, REAL_ANGLES), (self.show_virtual, VIRTUAL_ANGLES),
+                           (self.show_crystal, CRYSTAL_COLUMNS)):
+            if not box.value:
+                hide.update(names)
+        keep = [c for c in df.columns if str(c) not in hide]
+        out = df[keep]
+        return out.T if self.transpose.value else out
+
+    def _table_html(self, df, floatfmt, max_rows):
+        df = self.view(df)
+        with pd.option_context("display.max_rows", max_rows):
+            table = df.to_html(float_format=floatfmt.format, max_rows=max_rows, border=0, na_rep="")
+        return ('<div style="overflow-x:auto;font-size:12px" class="bernina-table">'
+                '<style>.bernina-table table{border-collapse:collapse}.bernina-table th,'
+                '.bernina-table td{padding:1px 6px;text-align:right;white-space:nowrap}'
+                '.bernina-table tr:nth-child(even){background:#f6f8fa}</style>' + table + "</div>")
+
     def _render(self):
-        self.widget.value = self._busy + "".join(self._parts)
+        tables = [p for p in self._parts if not isinstance(p, str)]
+        self.bar.layout.display = "flex" if tables else "none"
+        self.html.value = self._busy + "".join(p if isinstance(p, str) else self._table_html(*p)
+                                               for p in self._parts)
 
     def clear_output(self):
         self._parts = []
@@ -379,12 +441,8 @@ class ResultArea:
         return False
 
     def show_df(self, df, floatfmt="{:.3f}", max_rows=200):
-        with pd.option_context("display.max_rows", max_rows):
-            table = df.to_html(float_format=floatfmt.format, max_rows=max_rows, border=0, na_rep="")
-        self.add_html('<div style="overflow-x:auto;font-size:12px" class="bernina-table">'
-                      '<style>.bernina-table table{border-collapse:collapse}.bernina-table th,'
-                      '.bernina-table td{padding:1px 6px;text-align:right;white-space:nowrap}'
-                      '.bernina-table tr:nth-child(even){background:#f6f8fa}</style>' + table + "</div>")
+        self._parts.append((df, floatfmt, max_rows))      # drawn by _render, through view()
+        self._render()
 
     def figure(self, fig, dpi=90):
         buf = io.BytesIO()
@@ -470,6 +528,10 @@ class ReflectionsApp:
                                           placeholder="e.g. R-3m, Fd-3m, 166", layout=L(width="240px"),
                                           style={"description_width": "84px"})
         self.cif = w.FileUpload(accept=".cif", multiple=False, description="CIF ...", layout=L(width="100px"))
+        names = cif_examples.names() if cif_examples is not None else []
+        self.cif_example = w.Dropdown(options=[("example CIF ...", "")] + [(cif_examples.title(n), n) for n in names],
+                                      value="", layout=L(width="190px", display="flex" if names else "none"),
+                                      tooltip="load one of hklforge's example structures, as if uploaded")
         self.cif_clear = w.Button(description="remove CIF", layout=L(width="100px", display="none"),
                                   tooltip="forget the CIF's atoms (|F|); the cell and space group stay")
         self.crystal_msg = w.HTML()
@@ -560,7 +622,7 @@ class ReflectionsApp:
             w.HBox([c[k] for k in ("uc_a", "uc_b", "uc_c", "uc_alpha", "uc_beta", "uc_gamma")],
                    layout=L(flex_flow="row wrap")),
             w.HBox([self.system, self.system_btn]),
-            w.HBox([c["space_group"], self.cif, self.cif_clear]), self.crystal_msg,
+            w.HBox([c["space_group"], self.cif, self.cif_example, self.cif_clear]), self.crystal_msg,
             c["surface_normal"], c["reference"], c["orientations"], c["mount"],
         ])
         self.tab_reflection = w.VBox([
@@ -687,6 +749,7 @@ class ReflectionsApp:
     def _build_view(self):
         self.view_frame = widgets.HTML(view_iframe(bernina_view_page(), 760, VIEW_ID), layout=L(width="100%"))
         self._bz_key, self._bz = None, None
+        self._sf_key, self._sf = None, None
         self.payload_holder = widgets.HTML()
         # the 3D page writes its detector choice here (see its sendDetector)
         self.det_from_view = widgets.Text(layout=L(display="none"))
@@ -936,6 +999,7 @@ class ReflectionsApp:
             hi.observe(self.recompute, names="value")
         self.system_btn.on_click(self._apply_system)
         self.cif.observe(self._on_cif, names="value")
+        self.cif_example.observe(self._on_cif_example, names="value")
         self.cif_clear.on_click(self._clear_cif)
         self.preset.observe(lambda ch: self.load_preset(ch["new"]), names="value")
         self.store_btn.on_click(self._toggle_store)
@@ -1283,6 +1347,10 @@ class ReflectionsApp:
         msg = view_message(None, dif._complete(angles), k=dif.k_magnitude(self.energy()), label=label,
                            targets=targets, n=self._pushes, ub=None if s is None else s.UB,
                            special_points=self._special_points())
+        if structure_factor_nodes is not None:   # the 3D view's spheres (None: no structure)
+            msg["structureFactors"] = self._structure_factors()
+        if structure_atoms is not None:          # the 3D view's real-space atoms (None: lattice points)
+            msg["structure"] = self._structure_atoms()
         if s is not None:      # sent as None too, so that emptying a field clears it in the view
             msg["nPhi"] = None if s.n_surface is None else [float(x) for x in s.n_surface]
             msg["refPhi"] = None if s.n_reference is None else [float(x) for x in s.n_reference]
@@ -1319,6 +1387,32 @@ class ReflectionsApp:
         self.payload_holder.value = payload_html(msg, VIEW_ID)
         if getattr(self, "d_follow", None) is not None and self.d_follow.value and self._det is not None:
             self.run_detector()
+
+    def _structure_factors(self) -> dict | None:
+        """|F|^2 of every reflection reachable at the energy, for the 3D view's
+        structure-factor spheres (cached per structure and energy), or None."""
+        if self.structure is None:
+            return None
+        key = (self.structure, round(self.energy(), 1))     # the object itself: a new CIF is a new one
+        if self._sf_key is None or key[0] is not self._sf_key[0] or key[1] != self._sf_key[1]:
+            try:
+                sf = structure_factor_nodes(self.structure, self.energy())
+            except Exception:                  # xraydb missing, or far too many reflections
+                sf = None
+            self._sf_key, self._sf = key, sf
+        return self._sf
+
+    def _structure_atoms(self) -> dict | None:
+        """The atoms of one cell for the 3D view's real-space drawing (cached), or None."""
+        if self.structure is None:
+            return None
+        if getattr(self, "_atoms_for", None) is not self.structure:
+            try:
+                self._atoms = structure_atoms(self.structure)
+            except Exception:
+                self._atoms = None
+            self._atoms_for = self.structure
+        return self._atoms
 
     def _special_points(self) -> dict | None:
         """Brillouin-zone special points of the cell and space group (cached), or None."""
@@ -1361,8 +1455,21 @@ class ReflectionsApp:
         if not items:
             return
         item = items[0] if isinstance(items, (list, tuple)) else list(items.values())[0]
+        self._load_cif_text(cry.to_cif_text(item["content"]))
+
+    def _on_cif_example(self, change):
+        name = change["new"]
+        if not name:
+            return
         try:
-            st = cry.read_cif(cry.to_cif_text(item["content"]))
+            self._load_cif_text(cif_examples.cif_text(name))
+        finally:
+            self.cif_example.value = ""          # back to the prompt, so the same one can be chosen again
+
+    def _load_cif_text(self, text: str):
+        """A CIF (uploaded or an example): structure, space group and cell."""
+        try:
+            st = cry.read_cif(text)
         except Exception as exc:
             self.crystal_msg.value = _err(f"CIF: {exc}")
             return
