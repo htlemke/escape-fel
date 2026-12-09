@@ -5,6 +5,7 @@ Nothing here touches the dispatcher: stubs for the unit tests, a local
 TestStream sender for the integration test.
 """
 import collections
+import logging
 import os
 import signal
 import socket
@@ -497,3 +498,30 @@ def test_a_paused_sender_does_not_end_the_tolerant_stream():
         ts.stop()
     assert not stream.processing_thread.is_alive()
     assert getattr(dh._RUNNING, "stream", None) is None
+
+
+# ---------------------------------------------------------------------------
+# Connection noise
+# ---------------------------------------------------------------------------
+
+def test_the_missing_type_notice_is_dropped_and_other_messages_kept(caplog):
+    log = logging.getLogger("bsread.data.helpers")
+    with caplog.at_level(logging.WARNING, logger="bsread.data.helpers"):
+        log.warning("'type' channel field not found. Parse as 64-bit floating-point number float64 (default).")
+        log.warning("something else")
+    assert [r.getMessage() for r in caplog.records] == ["something else"]
+
+
+def test_the_bsread_source_class_is_used_not_the_deprecated_function():
+    made = []
+
+    class FakeBsread:
+        def Source(self, *args, channels=None, **kwargs):  # noqa: N802
+            made.append(channels)
+            return object()
+
+        def source(self, *args, **kwargs):
+            raise AssertionError("deprecated source() called")
+
+    dh._FillMissingBsread(FakeBsread()).source(host="h", channels=["A"])
+    assert made == [["A"]]

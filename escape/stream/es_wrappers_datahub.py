@@ -58,6 +58,7 @@ Quick start
 
 import queue
 import threading
+import warnings
 import time
 import logging
 from collections import OrderedDict, deque
@@ -65,6 +66,24 @@ from collections import OrderedDict, deque
 from .pulse_align import PulseCache, PulseJoin, depth_for_delay
 
 _logger = logging.getLogger(__name__)
+
+
+# Noise on every new dispatcher connection that says nothing to a user:
+# - bsread logs "'type' channel field not found. Parse as ... float64" for each
+#   channel whose source leaves the type out of its data header. The protocol
+#   makes float64 the default for that, so the values are right; a Stream
+#   cannot change the sender's header. Dropped here, everything else from that
+#   logger stays.
+# - psi-datahub (1.1.13) uses datetime.utcfromtimestamp and Thread.setDaemon,
+#   deprecated in Python 3.12: ignored for warnings raised in datahub's own
+#   modules only.
+class _DropMissingTypeNotice(logging.Filter):
+    def filter(self, record):
+        return "'type' channel field not found" not in record.getMessage()
+
+
+logging.getLogger("bsread.data.helpers").addFilter(_DropMissingTypeNotice())
+warnings.filterwarnings("ignore", category=DeprecationWarning, module=r"datahub(\.|$)")
 
 # ---------------------------------------------------------------------------
 # Optional imports — datahub and its streaming classes
@@ -158,7 +177,10 @@ class _FillMissingBsread:
 
     def source(self, *args, channels=None, **kwargs):
         return _FillMissingSource(
-            self._bsread.source(*args, channels=channels, **kwargs), channels, getattr(_RUNNING, "stream", None)
+            # Source(): bsread's source() is the same, plus a DeprecationWarning
+            getattr(self._bsread, "Source", self._bsread.source)(*args, channels=channels, **kwargs),
+            channels,
+            getattr(_RUNNING, "stream", None),
         )
 
 
@@ -472,6 +494,13 @@ class _GroupedDispatcherContext:
 
     # -- connections ---------------------------------------------------
     FIRST_DATA_WAIT = 30.0  # s a fresh connection may take to deliver a channel
+    # Messages datahub keeps for us per connection (its default: 100). The
+    # dispatcher pauses for up to a few seconds and then sends the backlog at
+    # once; a 100-message buffer dropped the oldest of it -- 21 % of a BPM's
+    # pulses, in holes of up to 1.5 s, every one a hole in a ratio over it
+    # (Bernina 2026-12-09). 3000 is 30 s at 100 Hz; it only fills while we
+    # are behind.
+    QUEUE_SIZE = 3000
 
     def _open(self, g):
         g.stream = None
@@ -480,7 +509,9 @@ class _GroupedDispatcherContext:
             for c in g.channels:
                 self.h._awaiting[c] = g.connected + self.FIRST_DATA_WAIT
         if g.channels:
-            g.stream = _TolerantBsreadStream(channels=list(g.channels), url=self.h.url, **_bsread_kwargs(self.h))
+            kwargs = _bsread_kwargs(self.h)
+            kwargs.setdefault("queue_size", self.QUEUE_SIZE)
+            g.stream = _TolerantBsreadStream(channels=list(g.channels), url=self.h.url, **kwargs)
 
     @staticmethod
     def _close(stream, timeout):

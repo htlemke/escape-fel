@@ -37,9 +37,12 @@ class FakeDispatcherStream:
     # (pulses DELAY old, delivered at once) -- what the real dispatcher does;
     # False: its first pulse arrives DELAY after connecting.
     late_backlog = False
+    instances = []
 
     def __init__(self, channels, url=None, **kwargs):
         self.channels = list(channels)
+        self.kwargs = kwargs
+        FakeDispatcherStream.instances.append(self)
         self.buf = collections.deque(maxlen=1000)
         self.cond = threading.Condition()
         self.aborted = False
@@ -105,6 +108,7 @@ def ew(monkeypatch):
     FakeDispatcherStream.hold = {}
     FakeDispatcherStream.mixed_switch = None
     FakeDispatcherStream.late_backlog = False
+    FakeDispatcherStream.instances = []
     w = es.EventWorker(
         dh.DataHubEventHandler(backend="bsread", late_threshold_s=0.5),
         make_default=False,
@@ -249,6 +253,16 @@ def test_a_combined_stream_waits_for_a_split_found_during_the_wait(ew):
     r._wait_for_data(timeout=0.3)
     assert len(r) >= 2
     r.accumulate(False)
+
+
+def test_connections_keep_a_backlog_burst(ew):
+    # datahub's own default (100 messages) dropped the oldest of the backlog
+    # the dispatcher sends after a pause
+    s = es.Stream("fast", ew)
+    s.accumulate(True)
+    assert wait_until(lambda: FakeDispatcherStream.instances, timeout=5)
+    assert FakeDispatcherStream.instances[0].kwargs["queue_size"] == dh._GroupedDispatcherContext.QUEUE_SIZE >= 3000
+    s.accumulate(False)
 
 
 def test_clock_offset_is_subtracted(ew, monkeypatch):
