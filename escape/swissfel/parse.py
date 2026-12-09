@@ -55,6 +55,47 @@ from escape.storage.dataset import (
 )
 
 
+# Channel types whose alias names become array names in the parsed DataSet.
+ALIAS_CHANNELTYPES = ("BS", "BSCAM", "JF")
+
+
+def add_alias(mapping, channel, alias):
+    """Record *alias* as one of the names of *channel*, keeping order.
+
+    The mapping is channel -> list of names, not channel -> name, because a
+    channel legitimately has more than one: the same detector can be a
+    component of two devices (a Jungfrau belonging to both the
+    diffractometer and the robot, say), and each of them names it. Keyed by
+    a single name, the second definition silently replaced the first, so one
+    of the two devices simply had no such array in the parsed data - with
+    nothing anywhere to say why.
+
+    DataSet already handles the list form: it appends the raw array once per
+    name, and _dedupe_array_for_alias deals with storing one source under
+    two names. Only this mapping had to stop collapsing them.
+    """
+    names = mapping.setdefault(channel, [])
+    if alias not in names:
+        names.append(alias)
+
+
+def merge_alias_entries(mapping, entries, channeltypes=ALIAS_CHANNELTYPES):
+    """Merge ``{"channel":..., "alias":..., "channeltype":...}`` records."""
+    for entry in entries or ():
+        if entry.get("channeltype") in channeltypes:
+            add_alias(mapping, entry["channel"], entry["alias"])
+
+
+def merge_alias_mapping(mapping, other):
+    """Merge a channel -> name(-s) mapping, e.g. the caller's own
+    ``alias_mappings``. A plain string value stays supported; it is simply
+    one name."""
+    for channel, alias in (other or {}).items():
+        names = alias if isinstance(alias, (list, tuple)) else [alias]
+        for name in names:
+            add_alias(mapping, channel, name)
+
+
 def _normalize_result_filepath(path, result_type):
     """Ensure *path* ends with ``.esc.<result_type>``; see
     :func:`escape.storage.dataset.normalize_result_filepath`."""
@@ -823,13 +864,10 @@ def load_dataset_from_scan(
             s_collection.append(s)
             file_alias_mappings = {}
             if "namespace_aliases" in s["scan_parameters"].keys():
-                talias_mappings = {
-                    ta["channel"]: ta["alias"]
-                    for ta in s["scan_parameters"]["namespace_aliases"]
-                    if ta["channeltype"] in ["BS", "BSCAM", "JF"]
-                }
-                file_alias_mappings.update(talias_mappings)
-                
+                merge_alias_entries(
+                    file_alias_mappings, s["scan_parameters"]["namespace_aliases"]
+                )
+
             if "aliases" in s["scan_parameters"].keys():
                 with open(
                     Path(metadata_file).parent
@@ -837,19 +875,15 @@ def load_dataset_from_scan(
                     "r",
                 ) as fh:
                     aliases_all = json.load(fh)
-                talias_mappings = {
-                    ta["channel"]: ta["alias"]
-                    for ta in aliases_all
-                    if ta["channeltype"] in ["BS", "BSCAM", "JF"]
-                }
-                file_alias_mappings.update(talias_mappings)
-            
-            file_alias_mappings.update(alias_mappings)
+                merge_alias_entries(file_alias_mappings, aliases_all)
+
+            merge_alias_mapping(file_alias_mappings, alias_mappings)
             alias_mappings = file_alias_mappings
 
             if verbose:
                 for tmpkey, tmpval in alias_mappings.items():
-                    print(tmpval, "      ", tmpkey)
+                    for tmpname in tmpval:
+                        print(tmpname, "      ", tmpkey)
 
             run_no = _extract_run_number(metadata_file)
             if run_no is None:
