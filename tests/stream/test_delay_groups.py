@@ -33,6 +33,10 @@ class FakeDispatcherStream:
     # did with a Jungfrau ROI and a BPM (escape stream_debug, 2026-11-17).
     # None: it keeps delivering the late channel only.
     mixed_switch = None
+    # A fresh connection with only the late channel starts with its backlog
+    # (pulses DELAY old, delivered at once) -- what the real dispatcher does;
+    # False: its first pulse arrives DELAY after connecting.
+    late_backlog = False
 
     def __init__(self, channels, url=None, **kwargs):
         self.channels = list(channels)
@@ -49,6 +53,8 @@ class FakeDispatcherStream:
         pid = pulse_now() - int(hold * RATE)  # a held-back stream starts in the past
         t_start = time.time()
         mixed = late and len(self.channels) > 1
+        if late and not mixed and self.late_backlog:
+            pid -= int(DELAY * RATE)
         while not self.aborted:
             if mixed and self.mixed_switch is not None and time.time() - t_start > self.mixed_switch:
                 late, pid = False, pulse_now()  # from now on prompt pulses, without "late"
@@ -98,6 +104,7 @@ def ew(monkeypatch):
     FakeDispatcherStream.skew = 0.0
     FakeDispatcherStream.hold = {}
     FakeDispatcherStream.mixed_switch = None
+    FakeDispatcherStream.late_backlog = False
     w = es.EventWorker(
         dh.DataHubEventHandler(backend="bsread", late_threshold_s=0.5),
         make_default=False,
@@ -229,6 +236,19 @@ def test_plot_wait_covers_the_split(ew):
     assert len(fast) >= 2
     fast.accumulate(False)
     late.accumulate(False)
+
+
+def test_a_combined_stream_waits_for_a_split_found_during_the_wait(ew):
+    # A fresh session does not know yet that "late" is late: the split is
+    # found during the wait, and the ratio's first matched pulse comes about
+    # DELAY after it. That restarts the wait's clock (r.plot_corr() of a
+    # Jungfrau ROI over a BPM gave up after 5 s, Bernina 2026-12-09).
+    FakeDispatcherStream.late_backlog = True
+    r = es.Stream("late", ew) / es.Stream("fast", ew)
+    r.accumulate(True)
+    r._wait_for_data(timeout=0.3)
+    assert len(r) >= 2
+    r.accumulate(False)
 
 
 def test_clock_offset_is_subtracted(ew, monkeypatch):

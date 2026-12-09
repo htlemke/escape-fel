@@ -413,3 +413,87 @@ def test_frozen_sender_recovers_by_itself():
     finally:
         ew.stopEventLoop()
         ts.stop()
+
+
+# ---------------------------------------------------------------------------
+# A pause in the dispatcher's stream is waited out, not a dead thread
+# ---------------------------------------------------------------------------
+
+class _Msg:
+    def __init__(self, data):
+        self.data = type("D", (), {"data": data})()
+
+
+class _PausingSource:
+    """bsread-source-like: `gaps` timed-out receives (None), then a message."""
+
+    def __init__(self, gaps, owner=None, abort_after=None):
+        self.gaps, self.calls, self.owner, self.abort_after = gaps, 0, owner, abort_after
+
+    def receive(self):
+        self.calls += 1
+        if self.abort_after is not None and self.calls >= self.abort_after:
+            self.owner.aborted = True
+        if self.calls <= self.gaps:
+            return None
+        return _Msg({"A": type("V", (), {"value": 1.0})()})
+
+
+def test_a_timed_out_receive_is_retried_while_the_stream_runs():
+    owner = type("Owner", (), {"aborted": False})()
+    src = _PausingSource(gaps=3)
+    msg = dh._FillMissingSource(src, ["A", "B"], owner).receive()
+    assert msg is not None and src.calls == 4
+    assert msg.data.data["B"] is dh._MissingValue  # still filled in
+    assert owner.quiet_timeouts == 3
+
+
+def test_an_aborted_stream_stops_waiting():
+    owner = type("Owner", (), {"aborted": False})()
+    src = _PausingSource(gaps=100, owner=owner, abort_after=2)
+    assert dh._FillMissingSource(src, ["A"], owner).receive() is None
+    assert src.calls == 2
+
+
+def test_without_an_owner_a_timeout_is_returned_as_before():
+    src = _PausingSource(gaps=1)
+    assert dh._FillMissingSource(src, ["A"]).receive() is None
+    assert src.calls == 1
+
+
+@pytest.mark.slow
+def test_a_paused_sender_does_not_end_the_tolerant_stream():
+    """datahub's real run() against a local sender frozen for longer than
+    bsread's receive timeout: the thread lives on and delivers again."""
+    pytest.importorskip("bsread")
+    if dh._TolerantBsreadStream is None:
+        pytest.skip("psi-datahub not installed")
+    port = _free_port()
+    ts = es.TestStream(port=port, interval=0.01)
+    ts.start()
+    # the TestStream sender is a ZMQ PUSH: a direct receiver pulls
+    stream = dh._TolerantBsreadStream(channels=[], url=f"localhost:{port}", mode="PULL", receive_timeout=1000)
+
+    def received(n, timeout):
+        got, deadline = 0, time.time() + timeout
+        while got < n and time.time() < deadline:
+            if stream.receive(timeout=0.2) is not None:
+                got += 1
+        return got
+
+    try:
+        assert received(20, 15) == 20
+        os.kill(ts._process.pid, signal.SIGSTOP)
+        time.sleep(2.5)  # > the 1 s receive timeout: datahub alone would end its thread
+        os.kill(ts._process.pid, signal.SIGCONT)
+        stream.drain()
+        assert received(20, 8) == 20
+        assert stream.processing_thread.is_alive()
+        assert stream.quiet_timeouts >= 1
+    finally:
+        stream.abort()
+        stream.join(timeout=3)
+        stream.close()
+        ts.stop()
+    assert not stream.processing_thread.is_alive()
+    assert getattr(dh._RUNNING, "stream", None) is None

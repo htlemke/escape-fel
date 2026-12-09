@@ -3018,11 +3018,18 @@ class Stream:
             ew.wait_for_restart()
         channels = self._channels()
         handler = getattr(ew, "_eventHandler", None)
-        # Data of a late channel (own dispatcher connection) arrives that much later.
-        delay = handler.expected_delay(channels) if hasattr(handler, "expected_delay") else 0.0
         awaiting = getattr(handler, "awaiting_data", None)
-        deadline = time.time() + timeout + delay
+        version = object()  # forces the first (re)computation below
         while len(self) < 2:
+            # Data of a late channel (own dispatcher connection) arrives that
+            # much later. A split found during the wait (a fresh session does
+            # not know yet that a Jungfrau ROI is 12 s late) restarts the
+            # clock with the new delay: the late connection's first pulses
+            # are older than anything the prompt one has kept for them.
+            if getattr(handler, "group_version", None) != version:
+                version = getattr(handler, "group_version", None)
+                delay = handler.expected_delay(channels) if hasattr(handler, "expected_delay") else 0.0
+                deadline = time.time() + timeout + delay
             if time.time() > deadline and not (awaiting and awaiting(channels)):
                 msg = f"no data for {self.name!r} (channels: {', '.join(channels) or '-'}) after {timeout + delay:.0f} s."
                 if self._stopped_by_error:

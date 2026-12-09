@@ -98,6 +98,18 @@ except ImportError:
 # module whose sources return each missing requested channel as None, which
 # is what ``incomplete: fill-null`` means. Reported upstream; drop this once
 # datahub handles it.
+#
+# The same loop also raises "Received None message." when bsread's receive
+# times out (3 s by default) -- a pause in the dispatcher's stream, not its
+# end. The thread then ends, the EventWorker reconnects every connection, and
+# the pulses a prompt group retained for a late one are gone; with a channel
+# 12 s late, pauses every few tens of seconds meant a combined Stream never
+# found a matching pulse (dispatcher pausing a BPM channel for > 3 s again and
+# again, Bernina 2026-12-09). So a timed-out receive is retried until the
+# datahub stream is aborted; total silence is the EventWorker's own watchdog's
+# business ("no events for ... s").
+
+_RUNNING = threading.local()  # .stream: the datahub stream whose run() is in this thread
 
 class _MissingValue:
     value = None
@@ -106,9 +118,10 @@ class _MissingValue:
 class _FillMissingSource:
     """bsread source wrapper: fills requested channels missing from a message."""
 
-    def __init__(self, src, channels):
+    def __init__(self, src, channels, owner=None):
         self._src = src
         self._channels = list(channels or [])
+        self._owner = owner  # the datahub stream, for its abort flag
 
     def __enter__(self):
         self._src.__enter__()
@@ -122,6 +135,10 @@ class _FillMissingSource:
 
     def receive(self, *args, **kwargs):
         msg = self._src.receive(*args, **kwargs)
+        while not msg and self._owner is not None and not getattr(self._owner, "aborted", True):
+            # receive timeout: the stream paused, wait again (see above)
+            self._owner.quiet_timeouts = getattr(self._owner, "quiet_timeouts", 0) + 1
+            msg = self._src.receive(*args, **kwargs)
         if msg:
             data = msg.data.data
             for ch in self._channels:
@@ -140,7 +157,9 @@ class _FillMissingBsread:
         return getattr(self._bsread, name)
 
     def source(self, *args, channels=None, **kwargs):
-        return _FillMissingSource(self._bsread.source(*args, channels=channels, **kwargs), channels)
+        return _FillMissingSource(
+            self._bsread.source(*args, channels=channels, **kwargs), channels, getattr(_RUNNING, "stream", None)
+        )
 
 
 def _make_tolerant_bsread_stream():
@@ -157,7 +176,15 @@ def _make_tolerant_bsread_stream():
         run.__defaults__,
         run.__closure__,
     )
-    return type("_TolerantBsreadStream", (BsreadStream,), {"run": tolerant_run})
+
+    def run_in_thread(self, query):
+        _RUNNING.stream = self
+        try:
+            return tolerant_run(self, query)
+        finally:
+            _RUNNING.stream = None
+
+    return type("_TolerantBsreadStream", (BsreadStream,), {"run": run_in_thread})
 
 
 _TolerantBsreadStream = _make_tolerant_bsread_stream() if _HAS_DATAHUB else None
